@@ -4,26 +4,30 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="wwd-data-mode" content="local">
-  <meta name="theme-color" content="#eef4ef">
-  <title>宽基观察台 · A 股 ETF 研究看板</title>
+  <meta name="theme-color" content="#112c2a">
+  <title>宽基观察台 · A 股宽基 ETF</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#content">跳到正文</a>
   <div class="layout">
     <aside class="rail">
       <a href="#overview" class="brand">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>宽基观察台</strong><small>ETF RESEARCH</small></span>
+        <span><strong>宽基观察台</strong><small>A 股宽基 ETF</small></span>
       </a>
-      <nav id="nav" aria-label="观测模块"></nav>
-      <div class="rail-foot"><span class="pulse"></span><div>公开数据观测<small>中国标准时间 UTC+8</small></div></div>
+      <nav id="nav" aria-label="看板导航"></nav>
     </aside>
     <main>
       <div class="topbar">
-        <span class="breadcrumb"><span>研究看板</span><i></i><strong id="crumb">市场总览</strong></span>
-        <div class="top-actions"><span id="status" class="status" aria-live="polite"><span></span>正在连接数据</span><button id="refresh" class="refresh" aria-label="刷新数据" title="刷新数据">↻</button></div>
+        <div class="data-times" role="group" aria-label="数据时间（北京时间）">
+          <span id="status" class="status" role="status">正在加载数据…</span>
+          <span id="quote-time" class="quote-time" hidden></span>
+          <span class="timezone">北京时间</span>
+        </div>
+        <button id="refresh" class="refresh" type="button"><span aria-hidden="true">↻</span>刷新</button>
       </div>
-      <div id="content" class="content" aria-live="off"><div class="empty">正在连接数据源</div></div>
+      <div id="content" class="content" tabindex="-1"><div class="empty">正在加载数据…</div></div>
     </main>
   </div>
   <script type="module" src="./app.js"></script>

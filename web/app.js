@@ -1,13 +1,13 @@
 import { chart, clearCharts } from "./chart.js";
 import { auditCharts, auditPage, exportAudit } from "./audit.js";
-import { completeMinuteDays, intradayMetrics, liveRows, marketVolume, mean, percent, ratio, shareModel, sign, signed, sum, symbol } from "./model.js";
+import { completeMinuteDays, intradayMetrics, liveRows, marketVolume, mean, percent, ratio, shareModel, signed, sum, symbol } from "./model.js";
 import { flowPage, shareCharts, sharesPage } from "./shares.js";
 import { futuresPage, goldCharts, goldPage, marginCharts, marginPage, marketCharts, marketPage } from "./market.js";
 import { $, cards, colored, drawTinyCharts, empty, escape, fundName, header, holdingCell, mult, note, panel, pill, plot, sort, sortable, table, value } from "./ui.js";
 
 const pages = [
   ["overview", "市场总览", "◫"], ["shares", "份额趋势", "▥"], ["flow", "资金动向", "⇄"],
-  ["live", "实时监控", "⊙"], ["market", "市场量能", "⌁"], ["margin", "融资融券", "◈"],
+  ["live", "分时监控", "⊙"], ["market", "市场量能", "⌁"], ["margin", "融资融券", "◈"],
   ["futures", "期货持仓", "≋"], ["gold", "黄金走势", "◇"], ["audit", "数据核验", "✓"], ["methods", "数据口径", "ⓘ"]
 ];
 const data = { errors: new Set(), snapshotMode: document.querySelector('meta[name="wwd-data-mode"]')?.content === "pages" };
@@ -28,6 +28,8 @@ const lastRequest = {};
 let manifestRequest;
 let lastManifestCheck = 0;
 let manifestError = false;
+let manualRefresh = false;
+let deferredRender = false;
 const dateTime = () => new Date().toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" });
 const formatChina = timestamp => new Date(timestamp).toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" });
 const datasetRevision = name => data.manifest?.revisions?.[paths[name]] || data.manifest?.generatedAt;
@@ -35,25 +37,34 @@ const datasetRevision = name => data.manifest?.revisions?.[paths[name]] || data.
 function status() {
   const q = data.quotes?.sh000001;
   const statusEl = $("status");
+  const quoteEl = $("quote-time");
+  const quote = q ? (q.date || "") + " " + (q.time || "") : "";
+  let message, quoteLabel;
+  let warning = data.errors.has("quotes");
   if (data.snapshotMode) {
     const published = data.manifest?.generatedAt;
-    statusEl.dataset.tone = manifestError || data.errors.has("quotes") || !q ? "warn" : "ok";
-    statusEl.title = q ? "报价来源时间 " + q.date + " " + q.time + "（北京时间）" : "";
-    statusEl.innerHTML = "<span></span>" + (published
-      ? (manifestError ? "更新检查失败 · " : "Pages 快照 · ") + escape(formatChina(published).slice(5, 16))
-      : manifestError ? "快照暂不可用" : "正在读取发布快照");
-    return;
+    const stamp = published && formatChina(published).slice(0, 16);
+    warning ||= manifestError;
+    message = manifestError ? (stamp ? "更新检查失败 · 上次快照 " + stamp : "快照暂不可用")
+      : stamp ? "快照生成 " + stamp : "正在加载快照…";
+    quoteLabel = quote ? (data.errors.has("quotes") ? "上次行情 " : "行情时间 ") + quote
+      : data.errors.has("quotes") ? "行情暂不可用" : "";
+  } else {
+    const now = dateTime();
+    const time = now.slice(11, 19);
+    const regular = (time >= "09:30:00" && time <= "11:30:00") || (time >= "13:00:00" && time < "15:00:00");
+    const gap = q && (Date.parse(now.replace(" ", "T") + "+08:00") - Date.parse(q.date + "T" + q.time + "+08:00")) / 1000;
+    const delayed = regular && q?.date === now.slice(0, 10) && gap > 120;
+    warning ||= delayed;
+    message = data.errors.has("quotes") ? "行情获取失败" : delayed ? "行情可能延迟"
+      : quote ? "行情时间 " + quote : "正在加载行情…";
+    quoteLabel = warning && quote ? "上次行情 " + quote : "";
   }
-  const now = dateTime();
-  const time = now.slice(11, 19);
-  const regular = (time >= "09:30:00" && time <= "11:30:00") || (time >= "13:00:00" && time < "15:00:00");
-  const gap = q && (Date.parse(now.replace(" ", "T") + "+08:00") - Date.parse(q.date + "T" + q.time + "+08:00")) / 1000;
-  const live = regular && q?.date === now.slice(0, 10);
-  const delayed = live && gap > 120;
-  statusEl.dataset.tone = data.errors.has("quotes") || !q || delayed ? "warn" : "ok";
-  statusEl.innerHTML = "<span></span>" + (q ?
-    (data.errors.has("quotes") ? "行情连接失败 · " : delayed ? "行情可能延迟 · " : live ? "盘中行情 · " : "最近行情 · ") + escape(q.time) :
-    data.errors.has("quotes") ? "行情源暂不可用" : "正在连接数据");
+  if (manualRefresh) message = "正在刷新…";
+  statusEl.dataset.tone = manualRefresh || (!q && !warning) ? "loading" : warning ? "warn" : "ok";
+  if (statusEl.textContent !== message) statusEl.textContent = message;
+  if (quoteEl.textContent !== quoteLabel) quoteEl.textContent = quoteLabel;
+  quoteEl.hidden = !quoteLabel;
 }
 
 function drawNav() {
@@ -61,16 +72,14 @@ function drawNav() {
   const nav = $("nav");
   if (nav.dataset.active === active) return;
   nav.dataset.active = active;
-  $("crumb").textContent = pages.find(([key]) => key === active)[1];
   nav.innerHTML = pages.map(([key, title, icon], i) => (
-    i === 0 ? '<div class="nav-label">市场研究</div>' : i === 8 ? '<div class="nav-label">参考</div>' : "") +
+    i === 0 ? '<div class="nav-label">市场研究</div>' : i === 8 ? '<div class="nav-label">数据说明</div>' : "") +
     '<a class="nav-link" href="#' + key + '"' + (key === active ? ' aria-current="page"' : "") +
     '><span class="nav-icon" aria-hidden="true">' + icon + "</span>" + title + "</a>").join("");
-  const chosen = nav.querySelector('[aria-current="page"]');
-  const viewport = nav.getBoundingClientRect();
-  const choice = chosen.getBoundingClientRect();
-  if (choice.right > viewport.right) nav.scrollLeft += choice.right - viewport.right + 4;
-  else if (choice.left < viewport.left) nav.scrollLeft += choice.left - viewport.left - 4;
+  if (nav.scrollWidth > nav.clientWidth) {
+    const chosen = nav.querySelector('[aria-current="page"]');
+    chosen.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 }
 
 function replaySeries(rows, date) {
@@ -95,7 +104,8 @@ function replaySeries(rows, date) {
 function overviewData() {
   const rows = liveRows(data.config, data.quotes || {}, model);
   const date = data.quotes?.sh000001?.date;
-  const basket = rows.filter(r => r.core && r.date === date);
+  const size = rows.filter(r => r.core).length;
+  const basket = date ? rows.filter(r => r.core && r.date === date) : [];
   const withDirection = basket.filter(r => r.net != null);
   const amount = sum(basket.map(r => r.amount));
   const directionAmount = sum(withDirection.map(r => r.amount));
@@ -119,32 +129,33 @@ function overviewData() {
   const completeProgress = progress.length && progress.every(Number.isFinite);
   const expected = completeProgress ? sum(withBaseline.map((r, i) => r.baseline * progress[i])) : null;
   const market = data.volume && marketVolume(data.volume.series, data.volume.names, data.volume.beijingHistory);
-  return { basket, net, amount, buy, sell, directionAmount, capMove, times, baseline, baseAmount, expected, market };
+  return { size, basket, net, amount, buy, sell, directionAmount, capMove, times, baseline, baseAmount, expected, market };
 }
 
 function signalLabel(rate) {
-  if (rate == null) return "等待行情";
-  if (Math.abs(rate) <= 3) return "买卖接近";
-  const side = rate > 0 ? "买" : "卖";
-  return (Math.abs(rate) >= 12 ? "明显偏" : "偏") + side;
+  if (rate == null) return "暂无方向数据";
+  if (Math.abs(rate) <= 3) return "买卖大致均衡";
+  const side = rate > 0 ? "买入" : "卖出";
+  return (Math.abs(rate) >= 12 ? "明显偏向" : "偏向") + side;
 }
 
 function signalSummary(facts) {
   const f = ratio(facts.buy, facts.directionAmount);
   const rate = ratio(facts.net, facts.directionAmount);
   const percentNet = rate == null ? null : rate * 100;
-  return '<div class="signal-head"><strong>' + signalLabel(percentNet) + '</strong><b class="' +
-    sign(facts.net) + '">' + colored(percentNet, 2, true) + '</b></div><div class="signal-bar" aria-label="买卖成交额比例">' +
+  return '<div class="signal-head"><strong>' + signalLabel(percentNet) + '</strong><div><small>净额占比</small><b>' +
+    colored(percentNet, 2, true) + '</b></div></div><div class="signal-bar" aria-hidden="true">' +
     (f == null ? "" : '<div class="signal-buy" style="width:' + f * 100 + '%"></div><div class="signal-sell" style="width:' +
-      (1 - f) * 100 + '%"></div>') + '</div><div class="legend-row"><span class="up">主动买入 ' + value(facts.buy) +
-    ' 亿</span><span class="down">主动卖出 ' + value(facts.sell) + ' 亿</span></div><div class="divider"></div>' +
+      (1 - f) * 100 + '%"></div>') + '</div><div class="legend-row"><span class="up">主动买入 ' + value(facts.buy, 2, " 亿元") +
+    '</span><span class="down">主动卖出 ' + value(facts.sell, 2, " 亿元") + '</span></div><div class="divider"></div>' +
     '<div class="metric-row"><span>上证指数</span><b>' + value(data.quotes?.sh000001?.price) + " " +
-    colored(data.quotes?.sh000001?.change, 2, true) + '</b></div><div class="metric-row"><span>核心池规模加权涨跌</span><b>' +
-    colored(facts.capMove, 2, true) + '</b></div><div class="metric-row"><span>较同刻成交基线</span><b>' +
-    mult(ratio(facts.baseAmount, facts.expected)) + '</b></div><div class="metric-row"><span>可估算基金</span><b>' +
-    facts.basket.filter(r => r.net != null).length + '/34</b></div>' +
-    '<details><summary>买卖偏向怎么算</summary>按净额占成交额分档，±3% 内为接近，达到 ±12% 为明显偏向。' +
-    '主动方向来自成交内外盘比例，不能确认成交账户身份。同刻基线将前20日全天均额按前4日同刻成交进度折算。</details>';
+    colored(data.quotes?.sh000001?.change, 2, true) + '</b></div><div class="metric-row"><span>核心 ETF 加权涨跌</span><b>' +
+    colored(facts.capMove, 2, true) + '</b></div><div class="metric-row"><span>同刻成交额倍数</span><b>' +
+    mult(ratio(facts.baseAmount, facts.expected)) + '</b></div><div class="metric-row"><span>方向估算覆盖</span><b>' +
+    facts.basket.filter(r => r.net != null).length + '/' + facts.size + ' 只</b></div>' +
+    '<details><summary>查看计算口径</summary>净额占比在 ±3% 内视为大致均衡，绝对值达到 12% 视为明显偏向。' +
+    '方向按内外盘成交量占比估算。核心 ETF 涨跌按基金规模加权。' +
+    '同刻基线由前 20 个交易日的日均成交额和前 4 个交易日的同刻成交进度折算。</details>';
 }
 
 function replaySummary(facts) {
@@ -155,10 +166,10 @@ function replaySummary(facts) {
     const netRate = ratio(t.net, t.amount);
     const index = data.minutes?.sh000001?.[data.quotes?.sh000001?.date]?.find(p => p[0] === t.time)?.[1];
     const indexChange = ratio(index, data.quotes?.sh000001?.prev);
-    return t.time + " · 价格方向推算 " + signed(t.net) + " 亿" + (netRate == null ? "" : " · " + percent(netRate * 100)) +
-      " · " + t.matched + "/34" + (indexChange == null ? "" : " · 上证 " + percent((indexChange - 1) * 100));
+    return t.time + " · 按分钟价格方向估算净额 " + signed(t.net) + " 亿元" + (netRate == null ? "" : " · 占比 " + percent(netRate * 100)) +
+      " · 覆盖 " + t.matched + "/" + facts.size + " 只" + (indexChange == null ? "" : " · 上证指数 " + percent((indexChange - 1) * 100));
   }
-  return "最新内外盘 " + signed(facts.net) + " 亿";
+  return facts.net == null ? "暂无内外盘数据。" : "最新净额 " + signed(facts.net) + " 亿元，按内外盘比例估算。";
 }
 
 function overview() {
@@ -166,30 +177,32 @@ function overview() {
   const facts = overviewData();
   const full = facts.market?.selected;
   const f = full || facts.market?.points.at(-1);
+  const closed = f?.time === "15:00";
+  const scope = full ? "沪深京" : facts.market?.scope;
   const day = model?.latest;
   const base = ratio(facts.baseAmount, facts.baseline);
   const displayed = [...facts.basket].filter(r => r.amount != null).sort((a, b) => b.amount - a.amount).slice(0, 6);
-  const controls = '<a href="#live" class="text-button">全部行情 ↗</a>';
-  return header("市场总览", "盘中成交、盘后份额和公开披露，为宽基 ETF 资金动向提供三个观察角度。",
-    q ? "行情日 " + q.date : null) +
+  const replayTime = facts.times[state.replay]?.time || "最新";
+  const controls = '<a href="#live" class="text-button">查看全部行情 <span aria-hidden="true">→</span></a>';
+  return header("市场总览", "查看核心宽基 ETF 的成交、涨跌与盘后申赎。", q?.date ? "行情日 " + q.date : null) +
     cards([
-      ["核心池成交额", value(facts.amount), "亿元", facts.basket.length + "/34 只 · 较前20日全天均额 " + mult(base), true],
-      ["主动净买入估算", colored(facts.net), "亿元", "按腾讯行情内外盘比例"],
-      ["净申赎估算", colored(day?.amount), "亿元", day ? day.date + " · 成交价取当日收盘" : "等待交易所份额披露"],
-      [full?.method === "收盘实值" ? "沪深京收盘成交" : "全日量能预测", value(f?.forecast, 0), "亿元",
-        f ? (full ? "沪深京 · " + full.method : facts.market.scope) + " · " + f.time : "等待五个完整同刻样本"]
+      ["核心 ETF 成交额", value(facts.amount), "亿元", "覆盖 " + facts.basket.length + "/" + facts.size + " 只" + (base == null ? "" : " · 前 20 日日均 " + mult(base)), true],
+      ["主动买卖净额（估算）", colored(facts.net), "亿元", "按内外盘成交量占比估算"],
+      ["净申赎额（估算）", colored(day?.amount), "亿元", day ? "份额日 " + day.date + " · 按当日收盘价估算" : "暂无可比的份额数据"],
+      [closed ? scope + "全天成交额" : "市场全天成交额预测", value(closed ? f?.value : f?.forecast, 0), "亿元",
+        f ? facts.market.date + " " + f.time + " · " + (closed ? "收盘实值" : scope) : "暂无市场成交数据"]
     ]) +
-    '<div class="split">' + panel("核心宽基成交进度", "比较今日和上一交易日同刻累计成交额。滑动可查看盘中方向回放。", plot("home-intraday") +
-      (facts.times.length ? '<label class="replay"><span>时点回放</span><input type="range" min="0" max="' + facts.times.length +
-        '" value="' + (state.replay ?? facts.times.length) + '" id="replay" aria-label="盘中回放">' +
-        '<output id="replay-clock">' + escape(state.replay == null ? "最新" : facts.times[state.replay]?.time || "最新") + '</output></label>' +
-        '<p class="note" id="replay-summary">' + escape(replaySummary(facts)) + "</p>" : ""), pill("亿元")) +
-    panel("主动买卖方向", "按当前成交内外盘估算", signalSummary(facts)) + "</div>" +
-    panel("重点 ETF 行情", "按当日成交额排列。份额列标注最近披露日期。", table(
-      ["基金", "最新价 / 元", "涨跌幅", "成交额 / 亿", "前20日均额比", "方向估算 / 亿", "最新份额 / 亿份"],
+    '<div class="split">' + panel("核心 ETF 成交进度", "比较两个交易日同一分钟的累计成交额。", plot("home-intraday") +
+      (facts.times.length ? '<div class="replay-box"><div class="replay"><label for="replay">盘中回放</label><input type="range" min="0" max="' + facts.times.length +
+        '" value="' + (state.replay ?? facts.times.length) + '" id="replay" aria-valuetext="' + escape(replayTime) + '">' +
+        '<output id="replay-clock" aria-hidden="true">' + escape(replayTime) + '</output></div>' +
+        '<p class="note" id="replay-summary">' + escape(replaySummary(facts)) + "</p></div>" : ""), pill("亿元")) +
+    panel("主动买卖方向", "按最新行情的内外盘比例估算。", signalSummary(facts)) + "</div>" +
+    panel("成交额前 6 只 ETF", "份额旁标注各基金的最近披露日期。", table(
+      ["基金", "最新价（元）", "涨跌幅", "成交额（亿元）", "较前 20 日日均", "主动买卖净额（亿元）", "最新份额（亿份）"],
       displayed.map(r => [fundName(r), value(r.price, 3), colored(r.change, 2, true), value(r.amount), mult(r.multiple),
         colored(r.net), value(r.shares) + (r.shareDate ? '<span class="code">' + r.shareDate.slice(5) + "</span>" : "")])), controls) +
-    panel("近期份额变化", "按最近可比交易日显示。", plot("home-shares"), '<a class="text-button" href="#shares">查看份额 ↗</a>');
+    panel("近期份额变化", "最近 35 个可完整估算申赎的交易日。", plot("home-shares"), '<a class="text-button" href="#shares">查看份额趋势 <span aria-hidden="true">→</span></a>');
 }
 
 function overviewCharts() {
@@ -206,8 +219,8 @@ function overviewCharts() {
       .map(([time]) => [time, sum(grids.map(r => r.get(time)))]);
   };
   chart($("home-intraday"), [
-    { name: "今日累计 · " + paired.length + "/34 只", points: sumCurve(day), area: true, color: "#148575" },
-    { name: "上一交易日", points: sumCurve(previousDate), dash: true, color: "#8a9ca0" }
+    { name: (day || "行情日") + " · " + paired.length + "/" + facts.size + " 只", points: sumCurve(day), area: true, color: "#087968" },
+    { name: previousDate || "上一交易日", points: sumCurve(previousDate), dash: true, color: "#647784" }
   ], { nonNegative: true, select: time => {
     const i = facts.times.findIndex(r => r.time === time);
     if (i >= 0) updateReplay(i, facts);
@@ -218,8 +231,12 @@ function overviewCharts() {
 
 function updateReplay(i, facts) {
   state.replay = i >= facts.times.length ? null : i;
-  if ($("replay")) $("replay").value = i;
-  if ($("replay-clock")) $("replay-clock").textContent = state.replay == null ? "最新" : facts.times[i]?.time || "最新";
+  const time = facts.times[state.replay]?.time || "最新";
+  if ($("replay")) {
+    $("replay").value = i;
+    $("replay").setAttribute("aria-valuetext", time);
+  }
+  if ($("replay-clock")) $("replay-clock").textContent = time;
   if ($("replay-summary")) $("replay-summary").textContent = replaySummary(facts);
 }
 
@@ -228,87 +245,102 @@ const quoteFields = {
   multiple: r => r.multiple, change: r => r.change, shares: r => r.shares, holding: r => r.huijin,
   same: r => r.metrics?.same, peak: r => r.metrics?.strongest?.value, clock: r => r.time
 };
-const quoteColumns = [["name", "ETF"], ["price", "价格"], ["change", "涨跌幅"], ["cap", "规模 / 亿"], ["amount", "成交额 / 亿"],
-  ["multiple", "前20日均额比"], ["net", "主动净买入 / 亿"], ["shares", "披露份额 / 亿份"], ["holding", "汇金年报 / 亿份"]];
+const quoteColumns = [["name", "基金"], ["price", "最新价（元）"], ["change", "涨跌幅"], ["cap", "规模（亿元）"], ["amount", "成交额（亿元）"],
+  ["multiple", "较前 20 日日均"], ["net", "主动买卖净额（亿元）"], ["shares", "披露份额（亿份）"], ["holding", "汇金持有份额（亿份）"]];
 
 function watchlist() {
   const rows = liveRows(data.config, data.quotes || {}, model);
-  const query = state.query.toLowerCase();
-  const shown = sort(rows.filter(r => (r.core || r.code === "159339") &&
-    (r.code + r.name + r.group).toLowerCase().includes(query)), state.liveOrder, quoteFields);
+  const query = state.query.trim().toLowerCase();
+  const tracked = rows.filter(r => r.core || r.code === "159339");
+  const shown = sort(tracked.filter(r => [r.code, r.name, r.group].some(text => text.toLowerCase().includes(query))), state.liveOrder, quoteFields);
   const columns = sortable("liveOrder", quoteColumns, state.liveOrder);
-  const view = table([columns[0], "指数", ...columns.slice(1), "较昨全天 / 亿", "近30日成交额", "行情时间"],
+  const view = shown.length ? table([columns[0], "跟踪指数", ...columns.slice(1), "较上一日全天（亿元）", "近 30 日成交额", "行情时间"],
     shown.map(r => [fundName(r), escape(r.group), value(r.price, 3), colored(r.change, 2, true), value(r.cap), value(r.amount),
       mult(r.multiple), colored(r.net), value(r.shares) + (r.shareDate ? '<span class="code">' + r.shareDate.slice(5) + "</span>" : ""),
       r.core ? holdingCell(r) : "—", colored(r.amount != null && r.previous != null ? r.amount - r.previous : null),
       '<canvas class="tiny-chart" width="68" height="23" data-spark="' + r.code + '" aria-label="近30日成交额柱状图"></canvas>',
-      escape(r.time || "—")]), "tall-table");
-  return { view, rows };
+      escape(r.time || "—")]), "tall-table") : empty("没有找到匹配的基金。试试其他名称、代码或指数。");
+  return { view, rows, count: "显示 " + shown.length + " / " + tracked.length + " 只基金" };
 }
 
 function livePage() {
   const q = data.quotes?.sh000001;
-  const { rows, view } = watchlist();
+  const { rows, view, count } = watchlist();
   const eligible = rows.filter(r => data.config.monitor.includes(r.code)).map(r => ({
     ...r, metrics: intradayMetrics(data.minutes?.[symbol(r.code)], r.date || q?.date)
   }));
-  const heads = sortable("monitorOrder", [["name", "ETF"], ["price", "现价"], ["change", "涨跌幅"],
-    ["amount", "当日 / 亿"], ["same", "同刻倍数"], ["peak", "最强15分钟"], ["clock", "行情时间"]], state.monitorOrder);
-  return header("实时监控", "查看重点宽基的分时放量、成交活跃度、最新价格和披露份额。", q?.date) +
-    panel("ETF 分时放量", (data.snapshotMode ? "使用最近发布的 Actions 快照。" : "每 15 秒刷新。") +
-      "同刻倍数、15 分钟滚动窗口和连续放量都使用前四个完整交易日。", table(
-      [...heads.slice(0, 4), "昨天 / 亿", "前4日平均 / 亿", ...heads.slice(4, 6), "连续放量", heads[6], "状态"],
+  const heads = sortable("monitorOrder", [["name", "基金"], ["price", "最新价（元）"], ["change", "涨跌幅"],
+    ["amount", "当日累计"], ["same", "同刻倍数"], ["peak", "15 分钟峰值"], ["clock", "行情时间"]], state.monitorOrder);
+  return header("分时监控", "比较重点 ETF 的盘中放量，按基金查询行情和份额。", q?.date ? "行情日 " + q.date : null) +
+    panel("ETF 分时放量", "与前 4 个完整交易日的同一时段比较。成交额单位为亿元。", table(
+      [...heads.slice(0, 4), "前一日全天", "前 4 日日均", ...heads.slice(4, 6), "最长连续放量", heads[6], "基准覆盖"],
       sort(eligible, state.monitorOrder, quoteFields).map(r => [fundName(r), value(r.price, 3), colored(r.change, 2, true),
         value(r.amount), value(r.metrics.previous), value(r.metrics.average), mult(r.metrics.same),
         r.metrics.strongest ? mult(r.metrics.strongest.value) + '<span class="code">' + r.metrics.strongest.time + "</span>" : "—",
-        r.metrics.longest ? r.metrics.longest + " 分钟" : "—", escape(r.time || "—"),
-        r.metrics.days === 4 ? "4/4日" : r.date ? "分时样本 " + (r.metrics.days || 0) + "/4" : "等待数据"]), "tall-table") +
-      note("连续放量用 15 分钟倍数达到 2 的连续分钟数。窗口与连续计数均不跨午休。")) +
-    panel("重点 ETF 行情与份额", "可按代码、名称或指数筛选，也可点击数据表头排序。",
-      '<div class="tool-row"><label>筛选 <input id="watch-search" type="search" class="search" placeholder="名称、代码或指数" value="' +
-      escape(state.query) + '"></label></div><div id="watch-results">' + view + "</div>" +
-      note("规模使用公开行情字段。前 20 日均额以完整交易日计算，历史成交额缺失时以收盘价×成交量估算。"),
-      pill(data.snapshotMode ? "Actions 定时快照" : "行情每 20 秒更新"));
+        r.metrics.strongest ? r.metrics.longest + " 分钟" : "—", escape(r.time || "—"),
+        r.metrics.days == null ? "暂无分时" : r.metrics.days + "/4 日"])) +
+      note("连续放量指 15 分钟滚动成交额持续达到历史同一时段均值的 2 倍。午休前后分别计算。"),
+      '<button class="text-button" type="button" data-action="watchSearch">搜索基金 <span aria-hidden="true">↓</span></button>') +
+    panel("重点 ETF 行情与份额", "选择带箭头的表头可排序。主动买卖净额按内外盘成交量占比估算。",
+      '<div class="tool-row watch-tools"><label for="watch-search">搜索基金</label><input id="watch-search" type="search" class="search" placeholder="名称、代码或指数" value="' +
+      escape(state.query) + '"><span id="watch-count" class="count" role="status">' + count + '</span></div><div id="watch-results">' + view + "</div>" +
+      note("历史成交额缺失时按收盘价乘成交量估算。汇金份额来自 2025 年报前十大持有人表。"),
+      data.snapshotMode ? "" : pill("每 20 秒检查"));
 }
 
 function liveCharts() {
-  const { rows } = watchlist();
+  const rows = liveRows(data.config, data.quotes || {}, model);
   drawTinyCharts($("content"), new Map(rows.map(r => [r.code, r.turnoverHistory])));
 }
 
 function methods() {
-  return header("数据口径", "核对观测指标、数据源和统计边界。") +
-    panel("三个观察角度", "份额、成交、定期报告分别回答不同问题。", '<ul class="source-list">' +
-      '<li>交易所披露总份额。相邻交易日有相同基金记录时计算差额，再乘以收盘价估算净申赎。数据来自 ' +
+  return header("数据口径", "查阅指标公式、数据来源与缺失数据的处理方式。") +
+    panel("ETF 份额、成交与年报", "", '<ul class="source-list">' +
+      '<li>净申赎估算取同一基金相邻交易日的份额差，乘以当日收盘价。份额数据来自 ' +
       '<a href="https://www.sse.com.cn/assortment/fund/etf/list/scale/">上交所</a> 和 <a href="https://www.szse.cn/market/fund/volume/etf/index.html">深交所</a>。</li>' +
-      '<li>盘中成交方向。主动买入按成交额和外盘成交量占比估算。分钟回放使用价格涨跌的方向作为代理，数据来自 <a href="https://gu.qq.com/">腾讯行情</a>。</li>' +
-      '<li>2025 年报汇金持仓。页面直接链接基金原始年报及表格页。披露日期和前十大持有人范围随结果显示。</li></ul>') +
-    panel("逐项核验", "验证最新收盘快照、交易所覆盖与基金披露原文。",
-      '<a class="text-button" href="#audit">打开数据核验 ↗</a>') +
-    panel("市场及衍生指标", "", '<ul class="source-list"><li>60 日乖离率依赖未复权价。月末和年末统计使用最后一个可比观察日。</li>' +
-      '<li>北交所成交额由逐只股票合计。全量分时历史不足时，北证50提供成交进度参考。两融数据来自 <a href="https://data.eastmoney.com/rzrq/zhtjday.html">东方财富</a>。</li>' +
-      '<li>期货公开排名来自 <a href="http://www.cffex.com.cn/ccpm/">中金所</a>，多空各合约前20名分别汇总。</li>' +
-      '<li>现货黄金来自 <a href="https://xaus.com/api/">XAUS</a>。人民币历史换算采用当前汇率，历史区间仅展示最高、最低和收盘。</li></ul>') +
-    panel("观察项目参考", "", '<ul class="source-list"><li><a href="https://dog.etftrack.cc.cd/">原站公开页面</a></li>' +
+      '<li>主动买入额按成交额乘以外盘成交量占比估算。盘中回放按分钟价格涨跌方向估算买卖净额。数据来自 <a href="https://gu.qq.com/">腾讯行情</a>。</li>' +
+      '<li>2025 年报汇金持有份额来自基金年报的前十大持有人表，数据核验页可直接打开对应页码。</li></ul>') +
+    panel("核对原始数据", "查看来源时间、样本覆盖和基金年报，或下载逐日复算 CSV。",
+      '<a class="text-button" href="#audit">查看数据核验 <span aria-hidden="true">→</span></a>') +
+    panel("市场、两融、期货与黄金", "", '<ul class="source-list"><li>60 日乖离率使用未复权收盘价。月度、年度份额取各期最后一个可用统计日。</li>' +
+      '<li>北交所成交额由逐只股票合计。全量分时历史不足时，用北证 50 估计北交所成交进度。</li>' +
+      '<li>融资融券账户统计来自 <a href="https://data.eastmoney.com/rzrq/zhtjday.html">东方财富</a>。沪深披露简报采用两家交易所各自的汇总数据。</li>' +
+      '<li>期货持仓排名来自 <a href="http://www.cffex.com.cn/ccpm/">中金所</a>，按合约分别汇总多头和空头公开前 20 名。</li>' +
+      '<li>现货黄金来自 <a href="https://xaus.com/api/">XAUS</a>。人民币历史价格按当前汇率折算，历史图显示最高、最低和收盘价。</li></ul>') +
+    panel("参考项目", "", '<ul class="source-list"><li><a href="https://dog.etftrack.cc.cd/">原站公开页面</a></li>' +
       '<li><a href="https://github.com/yipeng-git/a-share-monitor">a-share-monitor</a> · MIT，ETF 日频份额与指数对照</li>' +
       '<li><a href="https://github.com/BRFG/etf-tracker">etf-tracker</a> · 宽基与细分行业看板</li>' +
       '<li><a href="https://github.com/wj624/national-team-etf-flow">national-team-etf-flow</a> · 同类指数份额流向归集</li></ul>');
 }
 
-function render() {
+function render({ routeChanged = false } = {}) {
+  deferredRender = false;
   drawNav();
   status();
   const key = route();
+  const content = $("content");
+  const focused = document.activeElement;
   if (!data.config) {
-    $("content").innerHTML = empty(data.errors.has("config") ? "数据配置加载失败，请刷新。" : "正在连接数据源");
+    content.innerHTML = empty(data.errors.has("config") || manifestError ? "看板加载失败，请点击刷新重试。" : "正在加载数据…");
+    if (routeChanged) content.focus({ preventScroll: true });
     return;
   }
+  const actions = () => focused?.dataset.action ? [...content.querySelectorAll('button[data-action="' + focused.dataset.action + '"]')]
+    .filter(btn => btn.dataset.value === focused.dataset.value) : [];
+  const actionIndex = routeChanged ? -1 : actions().indexOf(focused);
+  const focusId = content.contains(focused) ? focused.id : "";
+  const wasHeading = focused?.matches(".page-head h1");
+  const tableScroll = new Map([...content.querySelectorAll(".table-frame")].map(frame =>
+    [frame.closest(".panel").querySelector("h2").textContent, [frame.scrollLeft, frame.scrollTop]]));
+  const openDetails = [...content.querySelectorAll("details")].map(detail => detail.open);
   const views = { overview, shares: () => sharesPage(model, state), flow: () => flowPage(model, state), live: livePage,
     market: () => marketPage(data, model, state), margin: () => marginPage(data, state), futures: () => futuresPage(data, state),
     gold: () => goldPage(data, state), audit: () => auditPage(data, model, state), methods };
-  clearCharts();
-  $("content").innerHTML = views[key]() +
-    ([...data.errors].some(name => needs[key]?.includes(name)) ? note("有数据源请求失败。已保留本次会话的最近有效数据；可点右上角重试。") : "");
+  clearCharts(!routeChanged);
+  const hasError = [...data.errors].some(name => needs[key].includes(name));
+  const error = '<p class="data-notice" role="status">部分数据更新失败。仍可查看已加载的数据，点击刷新可重试。</p>';
+  const view = views[key]();
+  content.innerHTML = hasError ? view.replace("</header>", "</header>" + error) : view;
   if (key === "overview") overviewCharts();
   if (key === "shares") shareCharts(model, state, date => pickShare(date));
   if (key === "market") marketCharts(data, model, state);
@@ -316,6 +348,18 @@ function render() {
   if (key === "gold") goldCharts(data, state);
   if (key === "live") liveCharts();
   if (key === "audit") auditCharts(model);
+  const heading = content.querySelector("h1");
+  if (routeChanged || wasHeading) {
+    heading?.focus({ preventScroll: true });
+    if (routeChanged) return;
+  }
+  for (const frame of content.querySelectorAll(".table-frame")) {
+    const offset = tableScroll.get(frame.closest(".panel").querySelector("h2").textContent);
+    if (offset) [frame.scrollLeft, frame.scrollTop] = offset;
+  }
+  content.querySelectorAll("details").forEach((detail, index) => { detail.open = openDetails[index] || false; });
+  const nextFocus = focusId ? $(focusId) : actions()[actionIndex];
+  nextFocus?.focus({ preventScroll: true });
 }
 
 const needs = {
@@ -326,7 +370,8 @@ const needs = {
 };
 function queueRender() {
   clearTimeout(timer);
-  if ($("watch-search") === document.activeElement || $("replay") === document.activeElement) {
+  if (document.activeElement?.matches(".content input, .content select, .content canvas, .content .legend button, .content summary, .table-frame")) {
+    deferredRender = true;
     status();
     return;
   }
@@ -386,36 +431,31 @@ async function refresh(force = false) {
   if (data.snapshotMode) {
     await checkManifest(force);
     if (!data.manifest) return;
-    for (const name of new Set(["config", "quotes", ...needs[route()]])) {
-      if (data.manifest.datasets.includes(paths[name])) load(name, force, datasetRevision(name));
-    }
-    return;
+    const names = [...new Set(["config", "quotes", ...needs[route()]])].filter(name => data.manifest.datasets.includes(paths[name]));
+    return Promise.all(names.map(name => load(name, force, datasetRevision(name))));
   }
-  if (!data.config) load("config", true);
-  load("quotes", force);
-  for (const item of needs[route()]) load(item, force);
+  const names = new Set(["quotes", ...needs[route()]]);
+  if (!data.config) names.add("config");
+  return Promise.all([...names].map(name => load(name, force || name === "config")));
 }
 function pickShare(date, scroll = true) {
   if (!model?.series.some(r => r.date === date)) return;
   state.shareDate = date;
   render();
-  if (scroll) $("shareDate")?.scrollIntoView({ block: "center", behavior: "smooth" });
+  if (scroll) $("shareDate")?.focus();
 }
 $("content").addEventListener("click", e => {
   const btn = e.target.closest("button[data-action]");
   if (!btn) return;
   const action = btn.dataset.action, next = btn.dataset.value;
+  if (action === "watchSearch") { $("watch-search")?.focus(); return; }
   if (action === "exportAudit") { exportAudit(data, model, state); return; }
   if (action === "sharePick") { pickShare(next); return; }
   if (state[action]?.key) state[action] = { key: next, asc: state[action].key === next ? !state[action].asc : next === "name" };
   else state[action] = next;
+  const sortedTable = btn.closest("thead")?.closest(".table-frame");
+  if (sortedTable) sortedTable.scrollTop = 0;
   if (action === "marginYear") state.marginMonth = "";
-  if (action === "marginMonth" || action === "marginYear") {
-    render();
-    const chosen = [...$("content").querySelectorAll('button[data-action="' + action + '"]')].find(b => b.dataset.value === next);
-    chosen?.focus({ preventScroll: true });
-    return;
-  }
   render();
 });
 $("content").addEventListener("change", e => {
@@ -427,18 +467,37 @@ $("content").addEventListener("change", e => {
 $("content").addEventListener("input", e => {
   if (e.target.id === "replay") updateReplay(Number(e.target.value), overviewData());
   if (e.target.id !== "watch-search") return;
-  state.query = e.target.value.trim();
-  const { view } = watchlist();
+  state.query = e.target.value;
+  const { view, count } = watchlist();
   $("watch-results").innerHTML = view;
+  $("watch-count").textContent = count;
   liveCharts();
 });
-$("content").addEventListener("focusout", e => {
-  if (e.target.id === "watch-search" || e.target.id === "replay") setTimeout(() => {
-    if (!document.activeElement?.closest(".content")) queueRender();
-  }, 20);
+$("content").addEventListener("focusout", () => {
+  if (deferredRender) setTimeout(() => { if (deferredRender) queueRender(); }, 0);
 });
-$("refresh").addEventListener("click", () => refresh(true));
-addEventListener("hashchange", () => { state.replay = null; window.scrollTo(0, 0); render(); refresh(); });
+$("refresh").addEventListener("click", async () => {
+  if (manualRefresh) return;
+  manualRefresh = true;
+  $("refresh").setAttribute("aria-disabled", "true");
+  status();
+  try { await refresh(true); }
+  finally {
+    manualRefresh = false;
+    $("refresh").removeAttribute("aria-disabled");
+    status();
+  }
+});
+document.querySelector(".skip-link").addEventListener("click", e => {
+  e.preventDefault();
+  $("content").focus();
+});
+addEventListener("hashchange", () => {
+  state.replay = null;
+  window.scrollTo(0, 0);
+  render({ routeChanged: true });
+  refresh();
+});
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 setInterval(refresh, data.snapshotMode ? 120_000 : 5000);
 render();

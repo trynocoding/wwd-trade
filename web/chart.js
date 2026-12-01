@@ -2,12 +2,17 @@ import { num } from "./model.js";
 
 const colors = ["#087f74", "#586af1", "#cc7944", "#a665af", "#467aac", "#c25456", "#6c8a42", "#a58b29"];
 const charts = new Map();
+const hiddenSeries = new Map();
 const observer = new ResizeObserver(entries => {
   for (const { target } of entries) charts.get(target)?.draw();
 });
 
-export function clearCharts() {
-  for (const host of charts.keys()) observer.unobserve(host);
+export function clearCharts(keepLegend = false) {
+  hiddenSeries.clear();
+  for (const [host, { hidden }] of charts) {
+    observer.unobserve(host);
+    if (keepLegend && hidden.size) hiddenSeries.set(host.id, new Set([...hidden].map(line => line.name)));
+  }
   charts.clear();
 }
 
@@ -15,7 +20,7 @@ export function chart(host, series, options = {}) {
   if (!host) return;
   const lines = series.filter(item => item.points.some(p => Number.isFinite(p[1])));
   if (!lines.length) {
-    host.innerHTML = '<div class="empty">等待可比较的数据</div>';
+    host.innerHTML = '<div class="empty">暂无可绘制的数据。</div>';
     return;
   }
   const keys = [...new Set(lines.flatMap(s => s.points.map(p => p[0])))].sort();
@@ -26,14 +31,24 @@ export function chart(host, series, options = {}) {
   const label = document.createElement("div");
   label.className = "chart-label";
   label.textContent = options.label || "";
-  const hidden = new Set();
+  const hidden = new Set(points.filter(line => hiddenSeries.get(host.id)?.has(line.name)));
+  if (hidden.size === points.length) hidden.delete(points[0]);
   if (options.legend !== false) {
     for (const line of points) {
+      const swatch = line.signed ? "linear-gradient(90deg, #c95e52 50%, #25866e 50%)" : line.color;
+      if (points.length === 1) {
+        const key = document.createElement("span");
+        key.className = "legend-key";
+        key.textContent = line.name;
+        key.style.setProperty("--swatch", swatch);
+        legend.append(key);
+        continue;
+      }
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = line.name;
-      button.style.setProperty("--swatch", line.color);
-      button.setAttribute("aria-pressed", "true");
+      button.style.setProperty("--swatch", swatch);
+      button.setAttribute("aria-pressed", String(!hidden.has(line)));
       button.onclick = () => {
         if (hidden.has(line)) hidden.delete(line);
         else if (hidden.size + 1 < points.length) hidden.add(line);
@@ -48,13 +63,14 @@ export function chart(host, series, options = {}) {
   const surface = document.createElement("canvas");
   surface.tabIndex = 0;
   surface.setAttribute("role", "img");
-  surface.setAttribute("aria-label", options.aria || points.map(p => p.name).join("、"));
+  surface.setAttribute("aria-label", (options.aria || points.map(p => p.name).join("、")) +
+    "。使用左右方向键查看数据" + (options.select ? "，按回车选择时点。" : "。"));
   const tooltip = document.createElement("div");
   tooltip.className = "chart-tooltip";
   tooltip.setAttribute("role", "status");
   tooltip.hidden = true;
   stage.append(surface, tooltip);
-  host.replaceChildren(...(label.textContent ? [label] : []), stage, ...(legend.childElementCount ? [legend] : []));
+  host.replaceChildren(...(legend.childElementCount ? [legend] : []), ...(label.textContent ? [label] : []), stage);
   const ctx = surface.getContext("2d");
   let hover = -1;
   let dimensions;
@@ -87,7 +103,7 @@ export function chart(host, series, options = {}) {
       return bottom - (value - min) / (max - min) * (bottom - top);
     };
     dimensions = { left, right, top, bottom, step, x };
-    ctx.font = '10px "Microsoft YaHei", system-ui';
+    ctx.font = '11px "Microsoft YaHei", system-ui';
     ctx.lineWidth = 1;
     ctx.fillStyle = "#687975";
     for (let i = 0; i <= 4; i++) {
@@ -197,7 +213,12 @@ export function chart(host, series, options = {}) {
   surface.classList.toggle("clickable", !!options.select);
   surface.onpointermove = event => { hover = position(event); draw(); };
   surface.onpointerleave = () => { hover = -1; draw(); };
-  surface.onclick = event => { const i = position(event); if (i >= 0) options.select?.(keys[i]); };
+  surface.onclick = event => {
+    hover = position(event);
+    draw();
+    if (hover >= 0) options.select?.(keys[hover]);
+  };
+  surface.onblur = () => { hover = -1; draw(); };
   surface.onkeydown = event => {
     if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
       event.preventDefault();
@@ -205,7 +226,7 @@ export function chart(host, series, options = {}) {
       draw();
     } else if (event.key === "Enter" && hover >= 0) options.select?.(keys[hover]);
   };
-  charts.set(host, { draw });
+  charts.set(host, { draw, hidden });
   observer.observe(host);
   draw();
 }
