@@ -1,0 +1,112 @@
+name: Publish ETF dashboard
+
+on:
+  push:
+    paths:
+      - ".github/workflows/pages.yml"
+      - "web/**"
+      - "tests/**"
+      - "data/pages-seed.json.gz"
+      - "*.py"
+      - "*.json"
+      - "requirements.txt"
+  workflow_dispatch:
+  schedule:
+    # UTC. Weekday snapshots during the Shanghai trading sessions.
+    - cron: "33,48 1 * * 1-5"
+    - cron: "3,18,33,48 2,5,6 * * 1-5"
+    - cron: "3,18,33 3 * * 1-5"
+    # 15:07 and 15:37 close collection, followed by 18:11, 21:37 and next-morning disclosures.
+    - cron: "7,37 7 * * 1-5"
+    - cron: "11 10 * * 1-5"
+    - cron: "37 13 * * 1-5"
+    - cron: "11 0 * * 1-5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wwd-trade-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ARCHIVE_REF: refs/heads/pages-data
+
+jobs:
+  build:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      pages: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install data collector dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+      - name: Restore recent provider cache
+        uses: actions/cache@v5
+        with:
+          path: .cache
+          key: pages-provider-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pages-provider-v1-
+      - name: Restore durable data archive
+        id: archive
+        env:
+          ARCHIVE_FILE: ${{ runner.temp }}/market-cache.json
+        run: |
+          set -euo pipefail
+          remote_ref="$(git ls-remote --heads origin "$ARCHIVE_REF")"
+          if [[ -n "$remote_ref" ]]; then
+            git fetch --no-tags origin "$ARCHIVE_REF"
+            parent="$(git rev-parse FETCH_HEAD)"
+            git show "$parent:market-cache.json" > "$ARCHIVE_FILE"
+            echo "parent=$parent" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify collector
+        run: python -m unittest discover -s tests -v
+      - name: Build static dashboard and collect data
+        env:
+          ARCHIVE_FILE: ${{ runner.temp }}/market-cache.json
+        run: python build_pages.py --output dist --state "$ARCHIVE_FILE"
+      - name: Save durable data archive
+        env:
+          ARCHIVE_FILE: ${{ runner.temp }}/market-cache.json
+          PREVIOUS_COMMIT: ${{ steps.archive.outputs.parent }}
+        run: |
+          set -euo pipefail
+          blob="$(git hash-object -w "$ARCHIVE_FILE")"
+          parents=()
+          if [[ -n "${PREVIOUS_COMMIT:-}" ]]; then
+            previous_blob="$(git rev-parse "$PREVIOUS_COMMIT:market-cache.json")"
+            if [[ "$blob" == "$previous_blob" ]]; then exit 0; fi
+            parents=(-p "$PREVIOUS_COMMIT")
+          fi
+          tree="$(printf '100644 blob %s\tmarket-cache.json\n' "$blob" | git mktree)"
+          commit="$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$tree" "${parents[@]}" -m 'Archive public ETF market observations')"
+          git push origin "$commit:$ARCHIVE_REF"
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
