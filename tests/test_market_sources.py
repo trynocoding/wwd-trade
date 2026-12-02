@@ -57,3 +57,24 @@ class SourceIntegrityTests(unittest.TestCase):
             providers.write_cache("szse-margin-" + day, [100, 23])
             providers.write_cache("szse-2026-11-01-2026-11-30", {day: {"159915": 107}})
             self.assertEqual(server.normal_history([day]), {day: {"159915": 107}})
+
+    def test_recent_share_history_recovers_missing_szse_rows_from_daily_report(self):
+        previous, day = "2026-11-30", "2026-12-01"
+        szse_core = {item["code"]: 100 for item in providers.UNIVERSE
+                     if item["core"] and item["code"].startswith("15")}
+
+        def szse_report(start, end):
+            if (start, end) == (day, day):
+                return {day: szse_core | {"159915": 102}}
+            if start == "2026-11-01":
+                return {previous: szse_core}
+            return {}
+
+        with (patch.object(providers, "today", return_value="2026-12-02"),
+              patch.object(providers, "sse", return_value={"510300": 500}),
+              patch.object(providers, "szse", side_effect=szse_report)):
+            history = server.collect_shares([previous, day])
+
+        self.assertEqual(history[previous]["159915"], 100)
+        self.assertEqual(history[day]["159915"], 102)
+        self.assertTrue(szse_core.keys() <= history[day].keys())

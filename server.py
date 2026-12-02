@@ -29,6 +29,15 @@ def collect_shares(dates):
     sz = {}
     for month in p.parallel(months, lambda bounds: p.szse(*bounds), 3).values():
         sz.update(month)
+    # The monthly export can lag behind the daily report for completed sessions.
+    szse_core = {item["code"] for item in p.UNIVERSE if item["core"] and item["code"].startswith("15")}
+    today = p.today()
+    after_close = datetime.now(p.CN).hour >= 15
+    missing_days = [d for d in dates if (d < today or (d == today and after_close))
+                    and not szse_core.issubset(sz.get(d, {}))]
+    for d, report in p.parallel(missing_days, lambda d: p.szse(d, d), 3).items():
+        if d in report:
+            sz[d] = sz.get(d, {}) | report[d]
     return {d: sh.get(d, {}) | sz.get(d, {}) for d in dates if sh.get(d) or sz.get(d)}
 
 
