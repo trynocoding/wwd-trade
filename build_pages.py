@@ -18,7 +18,8 @@ import server
 VERSION = 1
 SEED = p.ROOT / "data" / "pages-seed.json.gz"
 DATE = r"20\d{2}-\d{2}-\d{2}"
-ARCHIVED = re.compile(rf"(?:sse|closing|beijing|beijing-reference)-{DATE}|szse-{DATE}-{DATE}|daily-sh000001|beijing-roster")
+ARCHIVED = re.compile(rf"(?:sse|szse-confirmed|closing|beijing|beijing-reference)-{DATE}"
+                      rf"|szse-{DATE}-{DATE}|daily-sh000001|beijing-roster")
 PUBLIC_CACHE = re.compile(
     r"daily-[A-Za-z0-9.]+|minute-[A-Za-z0-9.]+|market-[0-9.]+|futures-[A-Z]+"
     rf"|margin-(?:sse|szse)-{DATE}|margin|gold-(?:spot|history|intraday)|quotes|beijing-quote"
@@ -60,11 +61,12 @@ def restore(path, include_live=False):
             p.write_cache(key, record["value"], observed_at=record["at"])
 
 
-def collect():
+def collect(*, now=None):
     # Collect quotes first so a post-close run includes its newly archived active-flow snapshot.
     snapshot = {"config": server.reference(), "quotes": server.live()}
     workers = {path.removeprefix("/api/"): collect_data for path, collect_data in server.ROUTES.items()
                if path not in ("/api/config", "/api/quotes", "/api/monitor")}
+    workers["historical"] = lambda: server.historical(shares_as_of=now)
     workers["volume"] = lambda: server.volume(pages=True)
     sources = p.parallel(workers, lambda name: workers[name](), count=3)
     snapshot.update(sources)
@@ -131,7 +133,7 @@ def main():
     now = datetime.now(p.CN)
     if not args.offline and now.weekday() < 5 and "15:05" <= now.strftime("%H:%M") <= "17:00":
         markets.reference_beijing_close(now.date().isoformat())
-    snapshot = collect()
+    snapshot = collect(now=None if args.offline else now)
     manifest = publish_files(args.output, snapshot)
     if args.state:
         args.state.parent.mkdir(parents=True, exist_ok=True)

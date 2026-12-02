@@ -1,5 +1,5 @@
 import argparse
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -30,11 +30,10 @@ def collect_shares(dates):
     for month in p.parallel(months, lambda bounds: p.szse(*bounds), 3).values():
         sz.update(month)
     # The monthly export can lag behind the daily report for completed sessions.
-    szse_core = {item["code"] for item in p.UNIVERSE if item["core"] and item["code"].startswith("15")}
     today = p.today()
     after_close = datetime.now(p.CN).hour >= 15
     missing_days = [d for d in dates if (d < today or (d == today and after_close))
-                    and not szse_core.issubset(sz.get(d, {}))]
+                    and not p.SZSE_CORE_CODES.issubset(sz.get(d, {}))]
     for d, report in p.parallel(missing_days, lambda d: p.szse(d, d), 3).items():
         if d in report:
             sz[d] = sz.get(d, {}) | report[d]
@@ -60,6 +59,10 @@ def normal_history(dates):
             logging.warning("Could not read %s", file.name)
     for date, row in latest.items():
         archive[date].update(row)
+    for file in p.CACHE.glob("szse-confirmed-20*.json"):
+        for day, row in p.read_cache(file.stem).get("value", {}).items():
+            if day in archive:
+                archive[day].update(row)
     return {d: r for d, r in archive.items() if r}
 
 
@@ -76,11 +79,31 @@ def reference():
             "monitor": p.MONITOR, "futures": p.FUTURES}
 
 
-def historical():
+def pages_share_history(dates, now):
+    # SZSE treats its evening figures as provisional. Take the completed trading days
+    # that have had a next-morning disclosure window in Beijing time.
+    cutoff = now.date() - timedelta(days=1 if now.time() >= time(8, 45) else 2)
+    eligible = [day for day in dates if day <= cutoff.isoformat()]
+    shares = normal_history(eligible)
+    for day, report in p.parallel(eligible[-2:], lambda day: p.szse(day, day, confirmed=True), 2).items():
+        row = {code: value for code, value in shares.get(day, {}).items() if p.symbol(code).startswith("sh")}
+        row.update(report.get(day, {}))
+        coverage = len(p.CORE_CODES.intersection(row))
+        if coverage == len(p.CORE_CODES):
+            shares[day] = row
+        else:
+            shares.pop(day, None)
+            logging.warning("ETF shares for %s are pending: %d/%d core funds; the next run will retry",
+                            day, coverage, len(p.CORE_CODES))
+    return shares
+
+
+def historical(*, shares_as_of=None):
     instruments = list(dict.fromkeys([p.symbol(r["code"]) for r in p.UNIVERSE] + list(p.INDEXES.values())))
     daily = p.parallel(instruments, p.day, 10)
     dates = [r[0] for r in daily["sh000001"]]
-    return {"tradingDays": dates, "daily": daily, "shares": normal_history(dates),
+    shares = normal_history(dates) if shares_as_of is None else pages_share_history(dates, shares_as_of)
+    return {"tradingDays": dates, "daily": daily, "shares": shares,
             "closing": p.closing_history(set(dates))}
 
 

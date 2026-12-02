@@ -10,7 +10,9 @@
 2. 打开仓库的 **Settings → Pages**，将 **Source** 设为 **GitHub Actions**。
 3. 在 **Actions → Publish ETF dashboard** 运行首次构建，发布成功后从 `github-pages` 环境打开站点。
 
-工作流支持默认分支的相关文件推送、手动构建和定时更新。工作日盘中约每 15 分钟启动一次，另有 08:11、15:07、15:37、18:11 和 21:37 的采集，时间均为北京时间。GitHub 可能延迟定时任务。页面顶部显示快照生成时间，行情和披露仍保留各自的来源时间。页面定期检查新快照，自动更新时只重新下载内容有变的数据。
+工作流支持默认分支的相关文件推送、手动构建和定时更新。工作日盘中约每 15 分钟启动一次，15:07、15:37 采集收盘快照，18:11 再采集盘后数据。北京时间周一至周六 08:47 更新已结束交易日的 ETF 份额，09:17 再检查，随后每次运行继续补采最近交易日。
+
+上交所基金网标注总规模于交易日 23:00 更新。深交所规模日表以次日早间更新值为准。采集器按真实交易日期读取两所数据，检查最新交易日的核心观察池覆盖。深交所日表缺行时会查询其基金网站的同一份公开报表。份额未齐时页面沿用上一个完整交易日，工作流日志记录缺口，下一轮自动补采。GitHub 定时事件可能延迟或漏发。页面顶部显示快照时间，行情及份额保留各自所属日期。 [上交所基金网](https://etf.sse.com.cn/) · [深交所 ETF 基金规模](https://www.szse.cn/market/fund/volume/etf/index.html)
 
 工作流会创建 **`pages-data`** 分支持久化交易所份额、北交所分时和 ETF 收盘档案。此分支只写数据，工作流用仓库自带的 `GITHUB_TOKEN` 更新。短期上游缓存走 Actions 缓存。首次构建有经过校验的公开数据作为初始快照，来源时间保留原值。近期行情取数失败时可沿用缓存，历史内外盘的缺口留空。 [GitHub Pages 自定义工作流](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages) · [Actions 定时触发说明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 

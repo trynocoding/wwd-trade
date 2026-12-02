@@ -30,6 +30,8 @@ UNIVERSE = [
     for row in json.loads((ROOT / "universe.json").read_text(encoding="utf-8-sig"))
 ]
 CODES = {item["code"] for item in UNIVERSE}
+CORE_CODES = {item["code"] for item in UNIVERSE if item["core"]}
+SZSE_CORE_CODES = {code for code in CORE_CODES if code.startswith("15")}
 INDEXES = {
     "上证指数": "sh000001", "沪深300": "sh000300", "上证50": "sh000016",
     "中证500": "sh000905", "中证1000": "sh000852", "科创50": "sh000688",
@@ -272,9 +274,9 @@ def sse(date):
     return cached("sse-" + date, ttl, load, {})
 
 
-def szse(start, end):
-    def load():
-        blob = get("https://www.szse.cn/api/report/ShowReport", {
+def szse(start, end, *, confirmed=False):
+    def report(host):
+        blob = get(f"https://{host}/api/report/ShowReport", {
             "SHOWTYPE": "xlsx", "CATALOGID": "scsj_fund_jjgm", "TABKEY": "tab1",
             "txtStart": start, "txtEnd": end, "jjlb": "ETF",
         }, "https://www.szse.cn/market/fund/volume/etf/index.html")
@@ -295,7 +297,22 @@ def szse(start, end):
             return result
         finally:
             book.close()
-    return cached(f"szse-{start}-{end}", DAY * 90 if end < today()[:7] else 15 * 60, load, {})
+
+    if not confirmed:
+        return cached(f"szse-{start}-{end}", DAY * 90 if end < today()[:7] else 15 * 60,
+                      lambda: report("www.szse.cn"), {})
+
+    def confirmed_report():
+        for host in ("www.szse.cn", "fund.szse.cn"):
+            try:
+                result = report(host)
+                if SZSE_CORE_CODES.issubset(result.get(start, {})):
+                    return {start: result[start]}
+            except Exception as error:
+                logging.warning("SZSE daily report for %s from %s: %s", start, host, error)
+        return {}
+
+    return cached(f"szse-confirmed-{start}", HOUR, confirmed_report, {})
 
 
 def margin():
