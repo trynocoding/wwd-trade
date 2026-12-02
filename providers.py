@@ -276,10 +276,15 @@ def sse(date):
 
 def szse(start, end, *, confirmed=False):
     def report(host):
-        blob = get(f"https://{host}/api/report/ShowReport", {
+        params = {
             "SHOWTYPE": "xlsx", "CATALOGID": "scsj_fund_jjgm", "TABKEY": "tab1",
             "txtStart": start, "txtEnd": end, "jjlb": "ETF",
-        }, "https://www.szse.cn/market/fund/volume/etf/index.html")
+        }
+        if confirmed:
+            # The exchange CDN can still serve the evening workbook on the same URL.
+            params["random"] = time.time_ns()
+        blob = get(f"https://{host}/api/report/ShowReport", params,
+                   "https://www.szse.cn/market/fund/volume/etf/index.html")
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Workbook contains no default style")
             book = load_workbook(BytesIO(blob), read_only=True, data_only=True)

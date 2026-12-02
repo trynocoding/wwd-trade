@@ -1,9 +1,12 @@
 from datetime import datetime
+from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+
+from openpyxl import Workbook
 
 import build_pages
 import providers
@@ -11,6 +14,30 @@ import server
 
 
 class PagesBuildTests(unittest.TestCase):
+    def test_confirmed_szse_report_bypasses_cdn_cache_and_retries_incomplete_export(self):
+        day = "2026-12-01"
+
+        def workbook(codes):
+            book = Workbook()
+            for code in codes:
+                book.active.append([day, code, "ETF", 100_000_000])
+            buffer = BytesIO()
+            book.save(buffer)
+            book.close()
+            return buffer.getvalue()
+
+        with (TemporaryDirectory() as folder, patch.object(providers, "CACHE", Path(folder)),
+              patch.object(providers, "get", side_effect=[workbook(["159915"]),
+                           workbook(providers.SZSE_CORE_CODES)]) as request):
+            result = providers.szse(day, day, confirmed=True)
+            self.assertEqual(result, {day: dict.fromkeys(providers.SZSE_CORE_CODES, 1.0)})
+            self.assertEqual(providers.read_cache(f"szse-confirmed-{day}")["value"], result)
+            first, second = request.call_args_list
+            self.assertIn("www.szse.cn", first.args[0])
+            self.assertIn("fund.szse.cn", second.args[0])
+            self.assertIn("random", first.args[1])
+            self.assertNotEqual(first.args[1]["random"], second.args[1]["random"])
+
     def test_pages_waits_until_next_morning_and_requires_the_confirmed_daily_report(self):
         previous, day = "2026-11-30", "2026-12-01"
         dates = [previous, day, "2026-12-02"]
